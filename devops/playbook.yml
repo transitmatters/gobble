@@ -29,6 +29,25 @@
       import_role:
         name: datadog.dd.agent
 
+    # The Agent reads the journal for what gobble's log files miss (see datadog_checks.journald), and it can only do
+    # that as a member of systemd-journal. Without it, journald hands the Agent nothing and says nothing.
+    - name: let the Datadog Agent read the journal
+      become: yes
+      become_user: root
+      user:
+        name: dd-agent
+        groups: systemd-journal
+        append: yes
+      register: dd_agent_groups
+
+    - name: restart the Datadog Agent to pick up its new group
+      when: dd_agent_groups.changed
+      become: yes
+      become_user: root
+      ansible.builtin.systemd_service:
+        name: datadog-agent
+        state: restarted
+
     - name: copy config file
       copy:
         src: local.json
@@ -59,6 +78,50 @@
           - cron
         state: latest
         update_cache: yes
+
+    # Logs go to Datadog, so the box only needs a short local copy. In Dec 2026 a traceback on every event filled the
+    # 32 GB disk in two days through /var/log/syslog. The journal is capped here and no longer forwarded to rsyslog,
+    # which wrote all of it to /var/log/syslog with no size limit. gobble.log and s3_upload.log rotate on their own.
+    - name: make the journald drop-in directory
+      become: yes
+      become_user: root
+      file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: cap the journal's size and stop forwarding it to syslog
+      become: yes
+      become_user: root
+      copy:
+        dest: /etc/systemd/journald.conf.d/gobble.conf
+        content: |
+          [Journal]
+          SystemMaxUse=500M
+          SystemMaxFileSize=50M
+          ForwardToSyslog=no
+      register: journald_conf
+
+    - name: apply the journal settings
+      when: journald_conf.changed
+      become: yes
+      become_user: root
+      ansible.builtin.systemd_service:
+        name: systemd-journald
+        state: restarted
+
+    # syslog.socket starts rsyslog on demand, so stop it too, and mask rsyslog so nothing starts it again
+    - name: turn off rsyslog
+      become: yes
+      become_user: root
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+        masked: "{{ item == 'rsyslog' }}"
+      loop:
+        - syslog.socket
+        - rsyslog
+      ignore_errors: true # an image without rsyslog has nothing to stop
 
     - name: install rust toolchain
       become: yes
@@ -114,13 +177,15 @@
         name: gobble
 
     # Only production uploads to the S3 bucket the Data Dashboard reads.
-    # flock -n skips a run if the previous one is still going; the skipped run's files go up with the next run
+    # flock -n skips a run if the previous one is still going; the skipped run's files go up with the next run.
+    # systemd-cat sends the job's output to the journal (tagged gobble-s3-upload) for the Agent, since cron has no
+    # mail server and would throw it away
     - name: upload events to s3
       when: dd_env == "prod"
       ansible.builtin.cron:
         name: upload todays events to s3
         minute: "0,30"
-        job: "cd /home/ubuntu/gobble && DD_VERSION={{ git_sha }} DD_GIT_COMMIT_SHA={{ git_sha }} DD_SERVICE=gobble DD_ENV=prod DD_LOGS_INJECTION=true flock -n /run/lock/gobble-s3-upload.lock /home/ubuntu/.local/bin/uv run ddtrace-run python3 src/s3_upload.py"
+        job: "cd /home/ubuntu/gobble && DD_VERSION={{ git_sha }} DD_GIT_COMMIT_SHA={{ git_sha }} DD_SERVICE=gobble DD_ENV=prod DD_LOGS_INJECTION=true systemd-cat -t gobble-s3-upload flock -n /run/lock/gobble-s3-upload.lock /home/ubuntu/.local/bin/uv run ddtrace-run python3 src/s3_upload.py"
 
   vars:
     # devops/dry_run.sh overrides these to test-provision a throwaway instance; production uses the defaults
@@ -156,8 +221,36 @@
             service: "gobble"
             source: python
             sourcecategory: sourcecode
+      # gobble's own records are in the files above. The journal holds what they can't: crashes before logging is set
+      # up, uv and ddtrace errors, systemd starting and stopping the units, the shutdown upload, and the s3_upload cron
+      # job's output. Warnings and errors gobble also writes to stderr are skipped here, since the files have them;
+      # every one of those JSON records has a logger.name key.
+      journald:
+        logs:
+          - type: journald
+            config_id: gobble-units
+            service: gobble
+            source: journald
+            include_units:
+              - gobble.service
+              - gobble-s3-flush.service
+            log_processing_rules:
+              - type: exclude_at_match
+                name: skip_records_already_in_log_files
+                pattern: logger\.name
+          - type: journald
+            config_id: gobble-s3-upload
+            service: gobble
+            source: journald
+            include_matches:
+              - SYSLOG_IDENTIFIER=gobble-s3-upload
+            log_processing_rules:
+              - type: exclude_at_match
+                name: skip_records_already_in_log_files
+                pattern: logger\.name
       systemd:
         init_config:
         instances:
           - unit_names:
             - gobble.service
+            - gobble-s3-flush.service
