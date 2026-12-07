@@ -448,3 +448,55 @@ class TestReleaseFreedMemory:
     def test_runs_where_available(self):
         # On Linux (production, CI) this really calls malloc_trim; elsewhere it's a no-op
         gtfs.release_freed_memory()
+
+
+class TestReadGtfsIdTypes:
+    def test_route_ids_stay_strings_in_a_large_trips_file(self, tmp_path):
+        """pandas infers types chunk by chunk, so a trips.txt whose first 65,536+ rows are numeric bus routes used to
+        come back with int route_ids next to str ones, and every event failed to merge against the schedule."""
+        # The chunk size shrinks as columns are added, so use the MBTA's 12 columns: that makes it 65,536 rows
+        numeric_rows = 70_000
+        trip_ids = [f"t{i}" for i in range(numeric_rows)] + ["red-1"]
+        route_ids = ["1"] * numeric_rows + ["Red"]
+        pd.DataFrame(
+            {
+                "route_id": route_ids,
+                "service_id": "WKDY",
+                "trip_id": trip_ids,
+                "trip_headsign": "Harvard",
+                "trip_short_name": "",
+                "direction_id": 0,
+                "block_id": "C01-6",
+                "shape_id": "010154",
+                "wheelchair_accessible": 1,
+                "trip_route_type": "",
+                "route_pattern_id": "1-_-0",
+                "bikes_allowed": 1,
+            }
+        ).to_csv(tmp_path / "trips.txt", index=False)
+        days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+        pd.DataFrame(
+            [{"service_id": "WKDY", **{d: 1 for d in days}, "start_date": 20261201, "end_date": 20261231}]
+        ).to_csv(tmp_path / "calendar.txt", index=False)
+        pd.DataFrame(columns=["service_id", "date", "exception_type"]).to_csv(
+            tmp_path / "calendar_dates.txt", index=False
+        )
+        pd.DataFrame({"stop_id": ["70061"], "parent_station": ["place-alfcl"]}).to_csv(
+            tmp_path / "stops.txt", index=False
+        )
+        pd.DataFrame(
+            {
+                "trip_id": ["t0", "red-1"],
+                "arrival_time": ["08:00:00", "08:00:00"],
+                "departure_time": ["08:00:00", "08:00:00"],
+                "stop_id": ["70061", "70061"],
+                "stop_sequence": [1, 1],
+            }
+        ).to_csv(tmp_path / "stop_times.txt", index=False)
+
+        with patch("gtfs.get_gtfs_archive", return_value=tmp_path):
+            archive = gtfs.read_gtfs(datetime.date(2026, 12, 4))
+
+        assert set(archive.trips.route_id.map(type)) == {str}
+        assert len(archive.trips_by_route_id("1")) == numeric_rows
+        assert not archive.trips_by_route_id("Red").empty

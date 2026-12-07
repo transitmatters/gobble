@@ -311,11 +311,11 @@ def get_services(date: datetime.date, archive_dir: pathlib.Path) -> List[str]:
     dateint = to_dateint(date)
     day_of_week = date.strftime("%A").lower()
 
-    cal = pd.read_csv(archive_dir / "calendar.txt")
+    cal = pd.read_csv(archive_dir / "calendar.txt", dtype={"service_id": str})
     current_services = cal[(cal.start_date <= dateint) & (cal.end_date >= dateint)]
     services = current_services[current_services[day_of_week] == 1].service_id.tolist()
 
-    exceptions = pd.read_csv(archive_dir / "calendar_dates.txt")
+    exceptions = pd.read_csv(archive_dir / "calendar_dates.txt", dtype={"service_id": str})
     exceptions = exceptions[exceptions.date == dateint]
     additions = exceptions[exceptions.exception_type == 1].service_id.tolist()
     subtractions = exceptions[exceptions.exception_type == 2].service_id.tolist()
@@ -339,14 +339,19 @@ def read_gtfs(date: datetime.date, routes_filter: Optional[Set[str]] = None) -> 
     archive_dir = get_gtfs_archive(dateint)
     services = get_services(date, archive_dir)
 
-    # specify dtypes to avoid warnings
-    trips = pd.read_csv(archive_dir / "trips.txt", dtype={"trip_short_name": str, "block_id": str})
+    # IDs must be read as strings. pandas parses a big file in chunks and infers each chunk's type on its own, so in a
+    # trips.txt over 65,536 rows whose first chunk is all numeric bus routes, route_id comes back as a mix of int and
+    # str. Events (always str) then fail to merge against the schedule, and route "1" finds no trips.
+    trips = pd.read_csv(
+        archive_dir / "trips.txt",
+        dtype={"route_id": str, "service_id": str, "trip_id": str, "trip_short_name": str, "block_id": str},
+    )
     trips = trips[trips.service_id.isin(services)]
     # filter by routes
     if routes_filter:
         trips = trips[trips.route_id.isin(routes_filter)]
 
-    stops = pd.read_csv(archive_dir / "stops.txt")
+    stops = pd.read_csv(archive_dir / "stops.txt", dtype={"stop_id": str, "parent_station": str})
 
     stop_times = pd.read_csv(
         archive_dir / "stop_times.txt", dtype={"trip_id": str, "stop_id": str}, usecols=STOP_TIMES_COLS
