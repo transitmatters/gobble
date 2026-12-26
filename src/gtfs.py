@@ -363,6 +363,13 @@ def read_gtfs(date: datetime.date, routes_filter: Optional[Set[str]] = None) -> 
     return GtfsArchive(trips=trips, stop_times=stop_times, stops=stops, service_date=date)
 
 
+def service_day_start(service_date: datetime.date) -> pd.Timestamp:
+    """The moment GTFS times count from: noon minus 12 hours. That's midnight, except on the two days a year the
+    clocks change, when it's an hour off."""
+    noon = pd.Timestamp(service_date) + pd.Timedelta(hours=12)
+    return noon.tz_localize(EASTERN_TIME) - pd.Timedelta(hours=12)
+
+
 @tracer.wrap()
 def batch_add_gtfs_headways(events_df: pd.DataFrame, trips: pd.DataFrame, stop_times: pd.DataFrame) -> pd.DataFrame:
     """A batch implementation of add_gtfs_headways--this will probably never be used, but we include it just in case."""
@@ -390,7 +397,7 @@ def batch_add_gtfs_headways(events_df: pd.DataFrame, trips: pd.DataFrame, stop_t
 
         # assign each actual timepoint a scheduled headway
         # merge_asof 'backward' matches the previous scheduled value of 'arrival_time'
-        days_events["arrival_time"] = days_events.event_time - pd.Timestamp(service_date).tz_localize(EASTERN_TIME)
+        days_events["arrival_time"] = days_events.event_time - service_day_start(service_date)
         augmented_events = pd.merge_asof(
             days_events.sort_values(by="arrival_time"),
             gtfs_stops[RTE_DIR_STOP + ["arrival_time", "scheduled_headway"]],
@@ -486,7 +493,7 @@ def add_gtfs_headways(
 
     # assign each actual timepoint a scheduled headway
     # merge_asof 'backward' matches the previous scheduled value of 'arrival_time'
-    event_df["arrival_time"] = event_df.event_time - pd.Timestamp(service_date).tz_localize(EASTERN_TIME)
+    event_df["arrival_time"] = event_df.event_time - service_day_start(service_date)
     augmented_event = pd.merge_asof(
         event_df,
         gtfs_stops[RTE_DIR_STOP + ["arrival_time", "scheduled_headway"]],
@@ -580,7 +587,7 @@ def add_cr_scheduled_values(
 
     service_date = event_df.service_date.iloc[0]
     augmented_event = event_df.copy()
-    augmented_event["arrival_time"] = event_df.event_time - pd.Timestamp(service_date).tz_localize(EASTERN_TIME)
+    augmented_event["arrival_time"] = event_df.event_time - service_day_start(service_date)
     augmented_event["scheduled_trip_id"] = scheduled_trip_id
     # A stop the train isn't scheduled to make has no benchmark
     augmented_event["scheduled_headway"] = scheduled.scheduled_headway.iloc[0] if len(scheduled) else np.nan
